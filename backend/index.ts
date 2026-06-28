@@ -2,6 +2,7 @@ import express from "express"
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import cors from "cors"
+import { prisma } from "./db";
 const app = express()
 
 app.use(express.json())
@@ -21,11 +22,7 @@ const S3 = new S3Client({
   credentials: {
     accessKeyId: R2_ACCESS_KEY_ID,
     secretAccessKey: R2_ACCESS_KEY,
-  },
-   // Prevent SDK from auto-injecting CRC32 checksum params into presigned URLs,
-  // which R2 doesn't support and causes CORS preflight failures.
-  requestChecksumCalculation: "WHEN_REQUIRED",
-  responseChecksumValidation: "WHEN_REQUIRED",
+  }
 });
 
 const ALLOWED_TYPES=[
@@ -51,9 +48,9 @@ app.post("/getPresignedUrl",async(req,res)=>{
         // Generate presigned URL for writing (PUT)
         // Specify ContentType to restrict uploads to a specific file type
         // This is to create a presigned url to upload the files
-        const {fileName,fileType} = req.body
+        const {fileName,fileType,fileSize} = req.body
 
-        if(!fileName || !fileType){
+        if(!fileName || !fileType || !fileSize){
             return res.json({message:"no request body"})
         }
 
@@ -61,6 +58,21 @@ app.post("/getPresignedUrl",async(req,res)=>{
             return res.json({message:`file not supported ${ALLOWED_TYPES}`})
         }
         const filePath = `files/${Date.now()}-${fileName}`
+        const response = await prisma.file.create({
+            data:{
+                size:fileSize,
+                mimeType:fileType,
+                name:fileName,
+                key:filePath
+            },
+            select:{
+                id:true
+            }
+        })
+        if(!response.id){
+            return res.json({message:"db down"})
+        }
+       
         const putUrl = await getSignedUrl(
             S3,
             new PutObjectCommand({
@@ -73,15 +85,55 @@ app.post("/getPresignedUrl",async(req,res)=>{
         console.log(filePath)
         console.log("https://pub-5770814ad3d84d35af9edb69aba111b7.r2.dev/"+filePath)
         return res.json({
+            id:response.id,
             putUrl,
-            finalVideoUrl:"https://pub-5770814ad3d84d35af9edb69aba111b7.r2.dev/"+filePath
+            finalUploadUrl:"https://pub-5770814ad3d84d35af9edb69aba111b7.r2.dev/"+filePath
         })
     } catch (error) {
-        
+        console.log(error)
+        return res.json({message:"error generateing presignedurl"})
     }
 })
 
 
+
+app.post("/filmetadata",async(req,res)=>{
+    try {
+        console.log(req.body)
+        const {id,name,size,mimeType,s3_url} = req.body
+        if(!id || !name || !size || !mimeType || !s3_url){
+            return res.json({message:"request body is missing"})
+        }
+        console.log(req.body)
+        const fileMetadata = await prisma.file.findFirst({
+            where:{
+                id
+            }
+        })
+        if(!fileMetadata){
+            return res.json({message:"please try gain uploading"})
+        }
+        if(fileMetadata?.status!=="PENDING" &&  fileMetadata?.s3_url !== undefined ){
+            return res.json({message:"file already uploaded"})
+        }
+        const response = await prisma.file.update({
+            where:{
+                id
+            },
+            data:{
+                status:"DONE",
+                s3_url
+            },
+            select:{
+                id :true
+            }
+        })
+        return res.json({message:response.id})
+    } catch (error) {
+        return res.json({message:"error with updating metadata"})
+        console.log(error)
+    }
+})
 
 
 app.listen(3000,()=>{
